@@ -3,9 +3,11 @@
  * @brief System tray implementation for Linux.
  */
 // standard includes
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+#include <time.h>
 
 // lib includes
 #ifdef TRAY_AYATANA_APPINDICATOR
@@ -26,9 +28,86 @@ static bool async_update_pending = false;
 static pthread_cond_t async_update_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t async_update_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/**
+ * How long tray_update() will wait for its callback before giving up.
+ *
+ * libnotify talks to the notification daemon over synchronous D-Bus, so a
+ * wedged daemon blocks the callback indefinitely. Callers run this on the
+ * stream teardown path, which is watchdogged, so waiting forever turns a
+ * cosmetic notification failure into a killed process.
+ *
+ * tray_update() waits at most twice, and callers typically call it twice per
+ * state change, so the worst case is four times this value. Keep it well under
+ * any caller-side watchdog.
+ */
+#define TRAY_UPDATE_TIMEOUT_SECONDS 1
+
 static AppIndicator *indicator = NULL;
 static int loop_result = 0;
 static NotifyNotification *currentNotification = NULL;
+
+/**
+ * Snapshot of the notification fields, owned by this file.
+ *
+ * struct tray holds borrowed pointers, and callers pass stack buffers for the
+ * notification text. The update callback used to be safe only because
+ * tray_update() blocked until it ran. Now that the wait can time out, the
+ * callback must not read caller memory that may already be gone, so the
+ * strings are copied here before the callback is queued.
+ */
+static char pending_notification_title[256];
+static char pending_notification_text[1024];
+static char pending_notification_icon[512];
+static void (*pending_notification_cb)() = NULL;
+static bool pending_notification_valid = false;
+
+static void copy_string(char *dest, size_t size, const char *src) {
+  if (src == NULL) {
+    dest[0] = '\0';
+    return;
+  }
+
+  strncpy(dest, src, size - 1);
+  dest[size - 1] = '\0';
+}
+
+/**
+ * Copies the caller's notification fields into storage this file owns.
+ * Must be called before the update callback is queued or invoked.
+ */
+static void snapshot_notification(const struct tray *tray) {
+  copy_string(pending_notification_title, sizeof(pending_notification_title), tray->notification_title);
+  copy_string(pending_notification_text, sizeof(pending_notification_text), tray->notification_text);
+  copy_string(pending_notification_icon, sizeof(pending_notification_icon), tray->notification_icon);
+  pending_notification_cb = tray->notification_cb;
+  pending_notification_valid = tray->notification_text != NULL;
+}
+
+/**
+ * Waits for a queued update to complete, but not forever.
+ *
+ * Returns true when the callback ran. On timeout the pending flag is cleared
+ * so the next caller is not made to inherit this stall; a callback that is
+ * still blocked in libnotify will simply find nothing left to signal.
+ */
+static bool wait_for_async_update(void) {
+  struct timespec deadline;
+  // PTHREAD_COND_INITIALIZER uses CLOCK_REALTIME, so the deadline must too.
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += TRAY_UPDATE_TIMEOUT_SECONDS;
+
+  int rc = 0;
+  pthread_mutex_lock(&async_update_mutex);
+  while (async_update_pending && rc == 0) {
+    rc = pthread_cond_timedwait(&async_update_cv, &async_update_mutex, &deadline);
+  }
+
+  const bool completed = !async_update_pending;
+  async_update_pending = false;
+  pthread_mutex_unlock(&async_update_mutex);
+
+  return completed;
+}
 
 static void _tray_menu_cb(GtkMenuItem *item, gpointer data) {
   (void) item;
@@ -91,16 +170,29 @@ static gboolean tray_update_internal(gpointer user_data) {
     // here
     app_indicator_set_menu(indicator, GTK_MENU(_tray_menu(tray->menu)));
   }
-  if (tray->notification_text != 0 && strlen(tray->notification_text) > 0 && notify_is_initted()) {
-    if (currentNotification != NULL && NOTIFY_IS_NOTIFICATION(currentNotification)) {
-      notify_notification_close(currentNotification, NULL);
-      g_object_unref(G_OBJECT(currentNotification));
+  if (pending_notification_valid && strlen(pending_notification_text) > 0 && notify_is_initted()) {
+    const char *notification_icon = pending_notification_icon[0] != '\0' ? pending_notification_icon : tray->icon;
+
+    if (currentNotification == NULL || !NOTIFY_IS_NOTIFICATION(currentNotification)) {
+      currentNotification = notify_notification_new(pending_notification_title, pending_notification_text, notification_icon);
+    } else {
+      // Reuse the existing notification instead of closing it and creating a
+      // new one. notify_notification_update() is purely local, whereas
+      // notify_notification_close() is a synchronous D-Bus round trip that
+      // blocks forever when the notification daemon stops responding. That
+      // hang is what used to stall stream teardown until the watchdog killed
+      // the process. Updating in place also keeps the same notification id,
+      // so the daemon replaces the existing popup, which is what closing and
+      // re-showing was trying to achieve anyway.
+      notify_notification_update(currentNotification, pending_notification_title, pending_notification_text, notification_icon);
     }
-    const char *notification_icon = tray->notification_icon != NULL ? tray->notification_icon : tray->icon;
-    currentNotification = notify_notification_new(tray->notification_title, tray->notification_text, notification_icon);
+
     if (currentNotification != NULL && NOTIFY_IS_NOTIFICATION(currentNotification)) {
-      if (tray->notification_cb != NULL) {
-        notify_notification_add_action(currentNotification, "default", "Default", NOTIFY_ACTION_CALLBACK(tray->notification_cb), NULL, NULL);
+      // Actions are not cleared by update(), so they would otherwise stack up
+      // on every notification once the object is reused.
+      notify_notification_clear_actions(currentNotification);
+      if (pending_notification_cb != NULL) {
+        notify_notification_add_action(currentNotification, "default", "Default", NOTIFY_ACTION_CALLBACK(pending_notification_cb), NULL, NULL);
       }
       notify_notification_show(currentNotification, NULL);
     }
@@ -121,26 +213,28 @@ void tray_update(struct tray *tray) {
 
   if (g_main_context_is_owner(g_main_context_default())) {
     // Invoke the callback directly if we're on the loop thread
+    snapshot_notification(tray);
     tray_update_internal(tray);
   } else {
     // If there's already an update pending, wait for it to complete
     // and claim the next pending update slot.
+    wait_for_async_update();
+
     pthread_mutex_lock(&async_update_mutex);
-    while (async_update_pending) {
-      pthread_cond_wait(&async_update_cv, &async_update_mutex);
-    }
     async_update_pending = true;
     pthread_mutex_unlock(&async_update_mutex);
+
+    // Copy the notification strings before queueing: the wait below can time
+    // out, after which the caller is free to destroy them.
+    snapshot_notification(tray);
 
     // Queue the update callback to the tray thread
     g_main_context_invoke(NULL, tray_update_internal, tray);
 
-    // Wait for the callback to run
-    pthread_mutex_lock(&async_update_mutex);
-    while (async_update_pending) {
-      pthread_cond_wait(&async_update_cv, &async_update_mutex);
-    }
-    pthread_mutex_unlock(&async_update_mutex);
+    // Wait for the callback to run. Bounded, because it may be blocked inside
+    // a synchronous libnotify call to an unresponsive notification daemon, and
+    // a tray notification must never be able to stall stream teardown.
+    wait_for_async_update();
   }
 }
 
@@ -156,12 +250,9 @@ static gboolean tray_exit_internal(gpointer user_data) {
 }
 
 void tray_exit(void) {
-  // Wait for any pending callbacks to complete
-  pthread_mutex_lock(&async_update_mutex);
-  while (async_update_pending) {
-    pthread_cond_wait(&async_update_cv, &async_update_mutex);
-  }
-  pthread_mutex_unlock(&async_update_mutex);
+  // Wait for any pending callbacks to complete, but do not let a stuck
+  // notification daemon keep the process from shutting down.
+  wait_for_async_update();
 
   // Perform cleanup on the main thread
   loop_result = -1;
